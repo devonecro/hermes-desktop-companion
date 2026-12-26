@@ -1,0 +1,95 @@
+#!/usr/bin/python3
+"""Open or focus a KDE app using its desktop entry and KWin window identity."""
+import argparse
+import json
+import re
+import subprocess
+import sys
+import time
+import gi
+gi.require_version("GioUnix", "2.0")
+from gi.repository import Gio, GioUnix
+
+KWIN = "org.kde.KWin"
+RUNNER = "/WindowsRunner"
+RUNNER_IFACE = "org.kde.krunner1"
+KWINDOW_ID = re.compile(r"^\d+_(\{[0-9a-fA-F-]{36}\})$")
+
+
+def kwin(path, interface, member, signature, *args):
+    result = subprocess.run(
+        ["/usr/bin/busctl", "--user", "--timeout=2s", "--json=short", "call", KWIN,
+         path, interface, member, signature, *args],
+        capture_output=True, text=True, check=True
+    )
+    return json.loads(result.stdout)["data"] if result.stdout.strip() else []
+
+
+def identity(name):
+    return str(name or "").casefold().removesuffix(".desktop")
+
+
+def desktop_entry(name):
+    entries = [entry for entry in Gio.AppInfo.get_all() if entry.get_id() and entry.should_show()]
+    exact_id = [entry for entry in entries if identity(entry.get_id()) == identity(name)]
+    exact_name = [entry for entry in entries if identity(entry.get_name()) == identity(name)]
+    options = exact_id or exact_name
+    if not options:
+        raise ValueError(f"No desktop entry named {name!r}. Use its app menu name or desktop ID.")
+    if len(options) > 1:
+        raise ValueError("Several apps match. Use a desktop ID: " + ", ".join(a.get_id() for a in options))
+    return options[0]
+
+
+def target_window(entry):
+    desk_id = identity(entry.get_id())
+    wm_class = entry.get_string("StartupWMClass") if isinstance(entry, GioUnix.DesktopAppInfo) else None
+    classes = {x for x in [desk_id, identity(wm_class), desk_id.rsplit(".", 1)[-1]] if x}
+    queries = dict.fromkeys((entry.get_name(), wm_class, desk_id.rsplit(".", 1)[-1]))
+    seen = set()
+    for query in filter(None, queries):
+        matches = kwin(RUNNER, RUNNER_IFACE, "Match", "s", query)[0]
+        for match_id, title, *_ in matches:
+            match = KWINDOW_ID.match(match_id)
+            if not match or match_id in seen:
+                continue
+            seen.add(match_id)
+            try:
+                raw = kwin("/KWin", KWIN, "getWindowInfo", "s", match.group(1))[0]
+                info = {key: value["data"] for key, value in raw.items()}
+            except subprocess.CalledProcessError:
+                continue
+            if not classes.intersection(identity(info.get(key)) for key in ("resourceClass", "resourceName", "desktopFile")):
+                continue
+            return match_id
+    return None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("app", help="Application menu name or desktop ID")
+    parser.add_argument("--focus-only", action="store_true", help="Wait for and activate a window without launching")
+    options = parser.parse_args()
+    entry = desktop_entry(options.app)
+    name = entry.get_name()
+    match_id = target_window(entry)
+    if not match_id and not options.focus_only:
+        subprocess.run(["/usr/bin/systemd-run", "--user", "--collect",
+                        "--property=ExitType=cgroup", "/usr/bin/gio", "launch",
+                        entry.get_filename()],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    until = time.monotonic() + 10
+    while not match_id and time.monotonic() < until:
+        time.sleep(.25)
+        match_id = target_window(entry)
+    if not match_id:
+        raise ValueError(f"No matching {name} window appeared. Foreground activation was not confirmed.")
+    kwin(RUNNER, RUNNER_IFACE, "Run", "ss", match_id, "")
+    print(f"Activated the {name} window.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError) as error:
+        sys.exit(str(error))

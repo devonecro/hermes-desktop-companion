@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+pocket_dir="$root/data/pocket"
+hermes_cmd=$(command -v hermes || true)
+if [[ $(uname -s)/$(uname -m) != Linux/x86_64 || -z "$hermes_cmd" ]]; then
+    echo "This installer needs Hermes and an x86-64 Linux desktop." >&2
+    exit 1
+fi
+install -d "$pocket_dir" "$HOME/.config/systemd/user"
+fetch() {
+    local url=$1 destination=$2 checksum=$3
+    if [[ -f "$destination" ]] && printf '%s  %s\n' "$checksum" "$destination" | sha256sum --check --status; then
+        return
+    fi
+    curl --fail --show-error --location --retry 2 --continue-at - --output "$destination.partial" "$url"
+    printf '%s  %s\n' "$checksum" "$destination.partial" | sha256sum --check
+    mv -- "$destination.partial" "$destination"
+}
+release_base=https://github.com/kyutai-labs/pocket-tts/releases/download/v4.0.1
+model_base=https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve
+fetch "$release_base/pocket-tts-3.3.0-x86_64-unknown-linux-gnu.tar.gz" "$pocket_dir/release.tar.gz" \
+    9abff0aa138a804e44052952d8c3bdaae247fb267ca8f4b83fe178897d1a0559
+fetch "https://raw.githubusercontent.com/kyutai-labs/pocket-tts/v4.0.1/pocket_tts/config/english.yaml" "$pocket_dir/upstream.yaml" \
+    8d0995b68708db77558b1a385df1fca7fd2f3d240da7619f864a9d37a7154af6
+fetch "$model_base/a7056f505a4a8ca72d8b5fb1440071d6f1a35739/languages/english/model.safetensors?download=true" "$pocket_dir/model.safetensors" \
+    4c56cbd171c63e8a26ea61f5d48b8a0cd8f3c51f4652c0ab9a19bfcced8c931d
+fetch "$model_base/00eac05ed3d16bdc3f6b5d598874019c34a89214/languages/english/tokenizer.json" "$pocket_dir/tokenizer.json" \
+    f498428e1eafee50492f7be13dc9bfafcfc12e508cd0eb1b01c92ecd5d8c6687
+fetch "$model_base/a3055dcb533cf2ec90458008a01e7cef550bae2a/languages/english/embeddings/george.safetensors?download=true" "$pocket_dir/george.safetensors" \
+    fc5ff4439cbbb532b69d2762524b55844e03352102f13376f2fa00443bc04090
+tar -xzf "$pocket_dir/release.tar.gz" -C "$pocket_dir" --strip-components=1
+/usr/bin/python3 - "$pocket_dir" <<'PY'
+import json
+from pathlib import Path
+import re
+import sys
+
+directory=Path(sys.argv[1])
+content=(directory/"upstream.yaml").read_text()
+for key, file in (("weights_path","model.safetensors"), ("weights_path_without_voice_cloning","model.safetensors"), ("tokenizer_path","tokenizer.json")):
+    content,count=re.subn(r"^(\s*"+key+r":).*?$", lambda match: match[1]+" "+json.dumps(str(directory/file)), content, flags=re.M)
+    if count != 1:
+        raise SystemExit(f"Unexpected upstream config for {key}")
+(directory/"english.yaml").write_text(content)
+PY
+install -m644 "$root/config/hermes-companion-pocket.service" "$HOME/.config/systemd/user/"
+systemctl --user daemon-reload
+systemctl --user restart hermes-companion-pocket.service
+ready=false
+for attempt in {1..40}; do
+    if curl --noproxy '*' -fsS --max-time 1 http://127.0.0.1:8769/health >/dev/null 2>&1; then
+        ready=true
+        break
+    fi
+    sleep .25
+done
+if [[ "$ready" != true ]]; then
+    journalctl --user -u hermes-companion-pocket.service -n 15 --no-pager >&2
+    exit 1
+fi
+preview_input=$(mktemp)
+trap 'rm -f -- "$preview_input"' EXIT
+printf '%s\n' 'Good evening. Your desktop assistant is ready. What would you like me to do next?' > "$preview_input"
+"$root/bin/pocket-speak" "$preview_input" "$root/data/island-preview.wav"
+"$hermes_cmd" config set --force tts.providers.companion_pocket.type command
+adapter=$(printf '%q' "$root/bin/pocket-speak")
+"$hermes_cmd" config set --force tts.providers.companion_pocket.command "$adapter {input_path} {output_path}"
+"$hermes_cmd" config set --force tts.providers.companion_pocket.output_format wav
+"$hermes_cmd" config set --force tts.providers.companion_pocket.timeout 50
+"$hermes_cmd" config set tts.provider companion_pocket
+systemctl --user enable hermes-companion-pocket.service
+printf 'Pocket TTS is ready. Preview: %s/data/island-preview.wav\n' "$root"

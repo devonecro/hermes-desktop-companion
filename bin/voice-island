@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -eu
+root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+layer_library=${HERMES_LAYER_SHELL_LIBRARY:-$(ldconfig -p | awk '/libgtk4-layer-shell.so.1 / { print $NF; exit }')}
+if [[ -z "$layer_library" ]]; then
+    echo "Install your distribution's GTK4 Layer Shell runtime first." >&2
+    exit 1
+fi
+export LD_PRELOAD="$layer_library${LD_PRELOAD:+:$LD_PRELOAD}"
+export GDK_BACKEND=wayland
+exec /usr/bin/python3 "$root/src/voice-island.py" "$@"

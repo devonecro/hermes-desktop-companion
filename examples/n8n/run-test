@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Execute a fixture workflow in a fresh, offline n8n Docker container."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+import uuid
+
+IMAGE = "docker.n8n.io/n8nio/n8n:latest"
+WORKFLOW_ID = "HermesFixture01"
+
+# The workflow JSON arrives over stdin. No host paths or credentials are mounted.
+CONTAINER_SCRIPT = '''
+set -eu
+cat > /tmp/fixture.json
+n8n import:workflow --input=/tmp/fixture.json >&2
+exec n8n execute --id=HermesFixture01 --rawOutput
+'''
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("workflow", type=Path, help="A fixture workflow JSON with a Manual Trigger")
+    args = parser.parse_args()
+    workflow = json.loads(args.workflow.read_text())
+    if not isinstance(workflow, dict) or not isinstance(workflow.get("nodes"), list):
+        parser.error("Expected a single exported workflow object with a nodes list.")
+    if not any(node.get("type") == "n8n-nodes-base.manualTrigger" for node in workflow["nodes"]):
+        parser.error("The fixture workflow needs a Manual Trigger.")
+    if any(node.get("credentials") for node in workflow["nodes"]):
+        parser.error("Replace credentialed nodes with fixtures before a test run.")
+
+    workflow = {key: workflow[key] for key in ("name", "nodes", "connections", "settings", "pinData") if key in workflow}
+    workflow.update(id=WORKFLOW_ID, active=False, isArchived=False)
+    name = "hermes-n8n-test-" + uuid.uuid4().hex[:12]
+    image_file = Path(__file__).with_name(".n8n-image")
+    image = image_file.read_text().strip() if image_file.is_file() else IMAGE
+    try:
+        result = subprocess.run(
+            ["docker", "run", "--rm", "-i", "--name", name, "--pull=never", "--network=none",
+             "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=128",
+             "--memory=768m", "--cpus=1",
+             "-e", "N8N_DIAGNOSTICS_ENABLED=false", "-e", "N8N_VERSION_NOTIFICATIONS_ENABLED=false",
+             "-e", "N8N_TEMPLATES_ENABLED=false", "-e", "N8N_LOG_LEVEL=info",
+             "--entrypoint", "/bin/sh", image, "-c", CONTAINER_SCRIPT],
+            input=json.dumps(workflow), text=True, timeout=120, capture_output=True,
+        )
+        output = result.stdout
+        decoder = json.JSONDecoder()
+        execution = None
+        offset = 0
+        for line in output.splitlines(keepends=True):
+            if line.strip() == "{":
+                try:
+                    candidate, _ = decoder.raw_decode(output, offset + len(line) - len(line.lstrip()))
+                    if isinstance(candidate, dict) and {"status", "finished", "data"} <= candidate.keys():
+                        execution = candidate
+                        break
+                except json.JSONDecodeError:
+                    pass
+            offset += len(line)
+        if result.returncode or not execution or not execution["finished"] or execution["status"] != "success":
+            for line in (result.stderr + "\n" + output).splitlines()[-35:]:
+                print(line, file=sys.stderr)
+            print("n8n did not report a successful fixture execution.", file=sys.stderr)
+            return result.returncode or 1
+        execution["data"].pop("resumeToken", None)
+        print(json.dumps(execution, indent=2))
+        return 0
+    except subprocess.TimeoutExpired:
+        subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=15, check=False)
+        print("The fixture run exceeded 120 seconds.", file=sys.stderr)
+        return 124
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError) as error:
+        sys.exit(str(error))

@@ -1,0 +1,39 @@
+{
+  "name": "Hermes smoke test",
+  "active": false,
+  "nodes": [
+    {
+      "id": "cf247ad0-a815-4a1f-9000-60c752f1707a",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [0, 0],
+      "parameters": {}
+    },
+    {
+      "id": "3177bc97-1b77-4886-a8ee-58385d98bbda",
+      "name": "Build result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [240, 0],
+      "parameters": {
+        "jsCode": "const items = [2, 3, 5];\nreturn [{ json: { total: items.reduce((a, b) => a + b, 0) } }];"
+      }
+    },
+    {
+      "id": "88894833-d987-4bea-9b75-500e1d15ae99",
+      "name": "Assert expected total",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 0],
+      "parameters": {
+        "jsCode": "const actual = $input.first().json.total;\nif (actual !== 10) throw new Error('Expected 10, got ' + actual);\nreturn [{ json: { passed: true, actual } }];"
+      }
+    }
+  ],
+  "connections": {
+    "Manual Trigger": {"main": [[{"node": "Build result", "type": "main", "index": 0}]]},
+    "Build result": {"main": [[{"node": "Assert expected total", "type": "main", "index": 0}]]}
+  },
+  "settings": {"executionOrder": "v1"}
+}

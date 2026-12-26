@@ -1,0 +1,20 @@
+#!/bin/bash
+set -eu
+service=org.mpris.MediaPlayer2.spotify
+object=/org/mpris/MediaPlayer2
+interface=org.mpris.MediaPlayer2.Player
+case "${1:-open}" in
+  open) exec "$(dirname -- "$0")/open-app" Spotify ;;
+  status) exec /usr/bin/busctl --user get-property "$service" "$object" "$interface" PlaybackStatus ;;
+  track)
+    /usr/bin/busctl --user --json=short get-property "$service" "$object" "$interface" Metadata |
+      /usr/bin/python3 -c 'import json, sys; d=json.load(sys.stdin)["data"]; print(json.dumps({key:d[key]["data"] for key in ("xesam:title","xesam:artist") if key in d}))'
+    exit
+    ;;
+  pause) method=Pause ;;
+  resume) method=Play ;;
+  next) method=Next ;;
+  previous) method=Previous ;;
+  *) echo 'Usage: spotify-control [open|status|track|pause|resume|next|previous]' >&2; exit 2 ;;
+esac
+exec /usr/bin/busctl --user call "$service" "$object" "$interface" "$method"

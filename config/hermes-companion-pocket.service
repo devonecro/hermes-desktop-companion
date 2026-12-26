@@ -1,0 +1,12 @@
+[Unit]
+Description=Hermes Desktop Companion Pocket TTS
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/hermes-desktop-companion/data/pocket/pocket-tts serve --host 127.0.0.1 --port 8769 --config %h/.local/share/hermes-desktop-companion/data/pocket/english.yaml --default-voice %h/.local/share/hermes-desktop-companion/data/pocket/george.safetensors
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
